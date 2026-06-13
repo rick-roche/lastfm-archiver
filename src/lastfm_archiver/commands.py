@@ -21,7 +21,11 @@ def build_client(config: Config) -> LastFmClient:
 
 
 def backfill(config: Config) -> int:
-    return _run_fetch(config, mode="backfill", from_uts=None)
+    with connect(config.sqlite_path) as conn:
+        initialize(conn)
+        start_page_value = get_state(conn, "historical_backfill_next_page")
+    start_page = int(start_page_value) if start_page_value else 1
+    return _run_fetch(config, mode="backfill", from_uts=None, start_page=start_page)
 
 
 def sync(config: Config) -> int:
@@ -31,10 +35,10 @@ def sync(config: Config) -> int:
         latest = row["latest"] if row else None
     overlap_seconds = config.sync_overlap_hours * 3600
     from_uts = max(0, int(latest) - overlap_seconds) if latest else None
-    return _run_fetch(config, mode="sync", from_uts=from_uts)
+    return _run_fetch(config, mode="sync", from_uts=from_uts, start_page=1)
 
 
-def _run_fetch(config: Config, mode: str, from_uts: int | None) -> int:
+def _run_fetch(config: Config, mode: str, from_uts: int | None, start_page: int) -> int:
     client = build_client(config)
     with connect(config.sqlite_path) as conn:
         initialize(conn)
@@ -43,12 +47,13 @@ def _run_fetch(config: Config, mode: str, from_uts: int | None) -> int:
         archive = ArchiveWriter(config.archive_root, stats.sync_run_id, fetched_at)
         try:
             _fetch_profile(conn, client, archive, config, stats)
-            _fetch_scrobbles(conn, client, archive, config, stats, from_uts)
+            _fetch_scrobbles(conn, client, archive, config, stats, from_uts, start_page if mode == "backfill" else 1, mode)
             _fetch_loved_tracks(conn, client, archive, config, stats)
             _update_success_state(conn, config, mode)
             if mode == "backfill":
                 set_state(conn, "historical_backfill_completed", "true")
                 set_state(conn, "historical_backfill_completed_at_utc", utc_now_iso())
+                set_state(conn, "historical_backfill_next_page", "1")
             conn.commit()
             finish_run(conn, stats, "success")
             print_summary(stats, "success")
@@ -73,9 +78,18 @@ def _fetch_profile(conn: sqlite3.Connection, client: LastFmClient, archive: Arch
     stats.records_inserted += 1
 
 
-def _fetch_scrobbles(conn: sqlite3.Connection, client: LastFmClient, archive: ArchiveWriter, config: Config, stats: RunStats, from_uts: int | None) -> None:
+def _fetch_scrobbles(
+    conn: sqlite3.Connection,
+    client: LastFmClient,
+    archive: ArchiveWriter,
+    config: Config,
+    stats: RunStats,
+    from_uts: int | None,
+    start_page: int,
+    mode: str,
+) -> None:
     total_tracks = 0
-    for page, params, response, tracks in client.iter_recent_tracks(config.username, config.page_limit, from_uts=from_uts):
+    for page, params, response, tracks in client.iter_recent_tracks(config.username, config.page_limit, from_uts=from_uts, start_page=start_page):
         stats.api_calls += 1
         archive.write_api_page(conn, "user.getRecentTracks", params, page, response, len(tracks))
         stats.raw_files_written += 1
@@ -92,6 +106,8 @@ def _fetch_scrobbles(conn: sqlite3.Connection, client: LastFmClient, archive: Ar
         stats.records_inserted += inserted
         stats.records_updated += updated
         total_tracks += len(records)
+        if mode == "backfill":
+            set_state(conn, "historical_backfill_next_page", str(page))
         conn.commit()
         print(f"  page {page}: {len(tracks)} tracks ({total_tracks} total)", flush=True)
 
@@ -160,11 +176,14 @@ def rebuild_db(config: Config) -> int:
     with connect(rebuild_path) as conn:
         initialize(conn)
         scrobbles = loved = profiles = 0
+        seen_datasets: set[str] = set()
+        loved_snapshots: dict[str, list[dict]] = {}
         for path in sorted((config.raw_root / "jsonl").glob("dataset=*/*/*/*.jsonl.gz")):
             with gzip.open(path, "rt", encoding="utf-8") as handle:
                 for line in handle:
                     envelope = json.loads(line)
                     dataset = envelope.get("dataset")
+                    seen_datasets.add(dataset)
                     raw = envelope.get("raw") or {}
                     fetched_at = envelope.get("fetched_at_utc") or utc_now_iso()
                     if dataset == "scrobbles":
@@ -175,17 +194,90 @@ def rebuild_db(config: Config) -> int:
                     elif dataset == "loved_tracks":
                         record = normalize_loved_track(config.username, raw)
                         if record:
-                            refresh_loved_tracks(conn, config.username, [record], fetched_at)
+                            loved_snapshots.setdefault(fetched_at, []).append(record)
                             loved += 1
                     elif dataset == "profile_snapshots":
                         insert_profile_snapshot(conn, normalize_profile(config.username, raw, fetched_at))
                         profiles += 1
+        for fetched_at in sorted(loved_snapshots):
+            refresh_loved_tracks(conn, config.username, loved_snapshots[fetched_at], fetched_at)
+
+        if "scrobbles" not in seen_datasets:
+            scrobbles += _rebuild_scrobbles_from_api_pages(conn, config)
+        if "loved_tracks" not in seen_datasets:
+            loved += _rebuild_loved_tracks_from_api_pages(conn, config)
+        if "profile_snapshots" not in seen_datasets:
+            profiles += _rebuild_profiles_from_api_pages(conn, config)
         conn.commit()
         print(f"Rebuilt database: {rebuild_path}")
         print(f"Scrobbles processed: {scrobbles}")
         print(f"Loved tracks processed: {loved}")
         print(f"Profile snapshots processed: {profiles}")
     return 0
+
+
+def _rebuild_scrobbles_from_api_pages(conn: sqlite3.Connection, config: Config) -> int:
+    count = 0
+    for path in sorted((config.raw_root / "api-pages" / "endpoint=user.getRecentTracks").glob("year=*/month=*/run=*/page-*.json.gz")):
+        response = _read_gzip_json(path)
+        fetched_at = _fetched_at_from_api_page(conn, path)
+        for track in _items(response, "recenttracks", "track"):
+            record = normalize_scrobble(config.username, track)
+            if record:
+                upsert_scrobbles(conn, [record], fetched_at)
+                count += 1
+    return count
+
+
+def _rebuild_loved_tracks_from_api_pages(conn: sqlite3.Connection, config: Config) -> int:
+    count = 0
+    snapshots: dict[str, list[dict]] = {}
+    for path in sorted((config.raw_root / "api-pages" / "endpoint=user.getLovedTracks").glob("year=*/month=*/run=*/page-*.json.gz")):
+        response = _read_gzip_json(path)
+        fetched_at = _fetched_at_from_api_page(conn, path)
+        for track in _items(response, "lovedtracks", "track"):
+            record = normalize_loved_track(config.username, track)
+            if record:
+                snapshots.setdefault(fetched_at, []).append(record)
+                count += 1
+    for fetched_at in sorted(snapshots):
+        refresh_loved_tracks(conn, config.username, snapshots[fetched_at], fetched_at)
+    return count
+
+
+def _rebuild_profiles_from_api_pages(conn: sqlite3.Connection, config: Config) -> int:
+    count = 0
+    for path in sorted((config.raw_root / "api-pages" / "endpoint=user.getInfo").glob("year=*/month=*/run=*/page-*.json.gz")):
+        response = _read_gzip_json(path)
+        fetched_at = _fetched_at_from_api_page(conn, path)
+        insert_profile_snapshot(conn, normalize_profile(config.username, response.get("user", {}), fetched_at))
+        count += 1
+    return count
+
+
+def _read_gzip_json(path: Path) -> dict:
+    with gzip.open(path, "rt", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def _items(response: dict, root_key: str, item_key: str) -> list[dict]:
+    root = response.get(root_key, {})
+    items = root.get(item_key, [])
+    if isinstance(items, dict):
+        return [items]
+    return items
+
+
+def _fetched_at_from_api_page(conn: sqlite3.Connection, path: Path) -> str:
+    row = conn.execute("SELECT fetched_at_utc FROM api_responses WHERE raw_file_path = ?", (str(path),)).fetchone()
+    if row:
+        return row["fetched_at_utc"]
+    run_part = next((part for part in path.parts if part.startswith("run=")), None)
+    if run_part:
+        run_id = run_part.removeprefix("run=")
+        date, time_part = run_id.split("T", 1)
+        return f"{date}T{time_part.replace('-', ':').removesuffix(':')}"
+    return utc_now_iso()
 
 
 def _count(conn: sqlite3.Connection, table: str) -> int:

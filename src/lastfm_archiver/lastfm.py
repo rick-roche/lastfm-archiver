@@ -41,14 +41,14 @@ class LastFmClient:
     def get_info(self, user: str) -> dict[str, Any]:
         return self.call("user.getInfo", user=user)
 
-    def iter_recent_tracks(self, user: str, limit: int, from_uts: int | None = None) -> Iterator[tuple[int, dict[str, Any], list[dict[str, Any]], dict[str, Any]]]:
-        yield from self._iter_paged("user.getRecentTracks", "recenttracks", "track", user=user, limit=limit, extended=1, from_=from_uts)
+    def iter_recent_tracks(self, user: str, limit: int, from_uts: int | None = None, start_page: int = 1) -> Iterator[tuple[int, dict[str, Any], dict[str, Any], list[dict[str, Any]]]]:
+        yield from self._iter_paged("user.getRecentTracks", "recenttracks", "track", start_page=start_page, user=user, limit=limit, extended=1, from_=from_uts)
 
-    def iter_loved_tracks(self, user: str, limit: int) -> Iterator[tuple[int, dict[str, Any], list[dict[str, Any]], dict[str, Any]]]:
+    def iter_loved_tracks(self, user: str, limit: int) -> Iterator[tuple[int, dict[str, Any], dict[str, Any], list[dict[str, Any]]]]:
         yield from self._iter_paged("user.getLovedTracks", "lovedtracks", "track", user=user, limit=limit)
 
-    def _iter_paged(self, method: str, root_key: str, item_key: str, **params: Any) -> Iterator[tuple[int, dict[str, Any], list[dict[str, Any]], dict[str, Any]]]:
-        page = 1
+    def _iter_paged(self, method: str, root_key: str, item_key: str, start_page: int = 1, **params: Any) -> Iterator[tuple[int, dict[str, Any], dict[str, Any], list[dict[str, Any]]]]:
+        page = start_page
         clean_params = {("from" if k == "from_" else k): v for k, v in params.items() if v is not None}
         while True:
             response = self.call(method, **clean_params, page=page)
